@@ -245,7 +245,173 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
     created_at TEXT NOT NULL,
     PRIMARY KEY (key, user_id, scope)
 );
+
+-- ===========================================================================
+-- 开工后变更（revision）领域：模拟印机、真实计数、可靠停机、变更单与旧品台账
+-- 设计原则：旧签样、原生产许可、真实已印计数全部保留；变更单与原订单关联但
+-- 绝不覆盖旧工单。所有计数只增不减，停机点以印机实际结算序号为准。
+-- ===========================================================================
+
+-- 单例虚拟业务时钟：默认手动推进（确定性测试/演示），可切换自动倍率。
+CREATE TABLE IF NOT EXISTS sim_state (
+    id               INTEGER PRIMARY KEY CHECK (id = 1),
+    sim_base_minutes REAL NOT NULL DEFAULT 0,      -- 上次锚定时的虚拟业务分钟
+    anchor_real_at   TEXT NOT NULL,                -- 锚定真实时刻
+    auto_multiplier  REAL NOT NULL DEFAULT 0,      -- 每真实分钟推进的虚拟分钟；0=纯手动
+    updated_at       TEXT NOT NULL
+);
+
+-- 模拟印机（本地印机，每分钟印 10 份）。
+CREATE TABLE IF NOT EXISTS presses (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    press_code      TEXT NOT NULL UNIQUE,
+    name            TEXT NOT NULL,
+    rate_per_minute INTEGER NOT NULL DEFAULT 10,
+    created_at      TEXT NOT NULL
+);
+
+-- 生产运行：每个工单一条，承载“真实已印计数”与等待时间；计数单调递增。
+CREATE TABLE IF NOT EXISTS production_runs (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_no              TEXT NOT NULL UNIQUE,
+    work_order_id       INTEGER NOT NULL UNIQUE REFERENCES work_orders(id),
+    permit_id           INTEGER NOT NULL REFERENCES permits(id),
+    order_id            INTEGER NOT NULL REFERENCES orders(id),
+    press_id            INTEGER NOT NULL REFERENCES presses(id),
+    spec_version        INTEGER NOT NULL,
+    generation          INTEGER NOT NULL DEFAULT 1, -- 停机后恢复即 +1，用于识别陈旧停机指令
+    status              TEXT NOT NULL CHECK (status IN ('running','paused','completed')),
+    rate_per_minute     INTEGER NOT NULL DEFAULT 10,
+    target_quantity     INTEGER NOT NULL,
+    printed_total       INTEGER NOT NULL DEFAULT 0, -- 已结算的真实已印份数（最后完成序号）
+    fractional_carry    REAL NOT NULL DEFAULT 0,    -- 未满 1 份的累计进度，避免丢份
+    last_sim_minutes    REAL NOT NULL,             -- 上次结算时的虚拟分钟
+    started_sim_minutes REAL NOT NULL,
+    wait_minutes        REAL NOT NULL DEFAULT 0,    -- 累计机器等待（停机）分钟
+    paused_sim_minutes  REAL,
+    completed_sim_minutes REAL,
+    created_at          TEXT NOT NULL,
+    updated_at          TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_runs_order ON production_runs(order_id, id);
+CREATE INDEX IF NOT EXISTS idx_runs_status ON production_runs(status);
+
+-- 可靠停机指令：原停止号可查询，回执可迟到/丢失，陈旧回执不得停错机器。
+CREATE TABLE IF NOT EXISTS stop_commands (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    stop_no            TEXT NOT NULL UNIQUE,
+    revision_order_id  INTEGER REFERENCES revision_orders(id),
+    work_order_id      INTEGER NOT NULL REFERENCES work_orders(id),
+    order_id           INTEGER NOT NULL REFERENCES orders(id),
+    press_id           INTEGER NOT NULL REFERENCES presses(id),
+    run_generation     INTEGER NOT NULL,            -- 签发时工单的生产代
+    reason             TEXT NOT NULL DEFAULT '',
+    issued_sim_minutes REAL NOT NULL,
+    status             TEXT NOT NULL CHECK (status IN ('issued','delivered','acked','obsolete')),
+    delivered_sim_minutes REAL,
+    stopped_sequence   INTEGER,                     -- 实际停机点（最后完成序号）
+    delivery_attempts  INTEGER NOT NULL DEFAULT 0,
+    acked_by           INTEGER REFERENCES users(id),
+    acked_at           TEXT,
+    ack_sim_minutes    REAL,
+    created_at         TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_stop_wo ON stop_commands(work_order_id, id);
+
+-- 开工后变更单：关联原订单与受影响旧工单，独立存续、不覆盖旧工单。
+CREATE TABLE IF NOT EXISTS revision_orders (
+    id                        INTEGER PRIMARY KEY AUTOINCREMENT,
+    revision_no               TEXT NOT NULL UNIQUE,
+    order_id                  INTEGER NOT NULL REFERENCES orders(id),
+    customer_id               INTEGER NOT NULL REFERENCES users(id),
+    affected_work_order_id    INTEGER NOT NULL REFERENCES work_orders(id),
+    original_proof_version_id INTEGER NOT NULL REFERENCES proof_versions(id),
+    reason                    TEXT NOT NULL,
+    new_file_id               INTEGER REFERENCES files(id),
+    new_filename              TEXT NOT NULL DEFAULT '',
+    new_file_sha              TEXT NOT NULL DEFAULT '',
+    new_file_mime             TEXT NOT NULL DEFAULT '',
+    strategy                  TEXT NOT NULL CHECK (strategy IN ('stop_first','cap_first')),
+    status                    TEXT NOT NULL,
+    printed_at_request        INTEGER NOT NULL,      -- 受理瞬间真实已印（不可变快照）
+    stop_command_id           INTEGER REFERENCES stop_commands(id),
+    stopped_sequence          INTEGER,
+    cost_rule_json            TEXT NOT NULL DEFAULT '{}',
+    cap_amount_fen            INTEGER,
+    cap_accepted_at           TEXT,
+    cap_accepted_by           INTEGER REFERENCES users(id),
+    quote_id                  INTEGER REFERENCES quotes(id),
+    final_amount_fen          INTEGER,
+    final_old_printed         INTEGER,               -- 结算时确认的旧稿实际印数
+    final_new_quantity        INTEGER,               -- 新稿应印数量（扣客户已接受旧稿，不扣报废）
+    service_confirmed_at      TEXT,
+    service_confirmed_by      INTEGER REFERENCES users(id),
+    customer_confirmed_at     TEXT,
+    customer_confirmed_by     INTEGER REFERENCES users(id),
+    new_spec_version          INTEGER,
+    new_proof_version_id      INTEGER REFERENCES proof_versions(id),
+    new_permit_id             INTEGER REFERENCES permits(id),
+    rejection_note            TEXT NOT NULL DEFAULT '',
+    rejected_by               INTEGER REFERENCES users(id),
+    withdrawn_at              TEXT,
+    created_at                TEXT NOT NULL,
+    updated_at                TEXT NOT NULL,
+    handled_at                TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_rev_order ON revision_orders(order_id, id);
+CREATE INDEX IF NOT EXISTS idx_rev_status ON revision_orders(status);
+
+-- 旧品处置：报废 / 客户接受部分交付 / 隔离待定，全部带数量与批准依据。
+CREATE TABLE IF NOT EXISTS stock_dispositions (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id         INTEGER NOT NULL REFERENCES orders(id),
+    revision_order_id INTEGER REFERENCES revision_orders(id),
+    work_order_id    INTEGER NOT NULL REFERENCES work_orders(id),
+    proof_version_id INTEGER NOT NULL REFERENCES proof_versions(id),
+    kind             TEXT NOT NULL CHECK (kind IN ('scrap','partial_delivery','quarantine')),
+    quantity         INTEGER NOT NULL CHECK (quantity > 0),
+    status           TEXT NOT NULL CHECK (status IN ('proposed','approved','rejected')),
+    requested_by     INTEGER REFERENCES users(id),
+    approved_by      INTEGER REFERENCES users(id),
+    approver_role    TEXT NOT NULL DEFAULT '',
+    note             TEXT NOT NULL DEFAULT '',
+    created_at       TEXT NOT NULL,
+    handled_at       TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_disp_order ON stock_dispositions(order_id, id);
+
+-- 系统级键值设置（如开发者选定的开工后变更停机策略）；非客户可选项。
+CREATE TABLE IF NOT EXISTS app_settings (
+    key        TEXT PRIMARY KEY,
+    value      TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 """
+
+# 既有库的增量列（幂等 ALTER）。测试库每次重建，但 data/ 下的旧库需要平滑迁移。
+_COLUMN_MIGRATIONS = {
+    "orders": [
+        ("unit_cost_fen", "INTEGER NOT NULL DEFAULT 0"),       # 已印旧稿每份实际成本（分）
+        ("plate_change_fee_fen", "INTEGER NOT NULL DEFAULT 0"),  # 一次换版费（分）
+        ("new_unit_cost_fen", "INTEGER NOT NULL DEFAULT 0"),   # 新印每份成本（分）
+    ],
+    "work_orders": [
+        ("press_id", "INTEGER"),
+        ("run_generation", "INTEGER NOT NULL DEFAULT 1"),
+    ],
+}
+
+
+def _column_names(conn: sqlite3.Connection, table: str) -> set[str]:
+    return {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    for table, columns in _COLUMN_MIGRATIONS.items():
+        existing = _column_names(conn, table)
+        for name, decl in columns:
+            if name not in existing:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
 
 
 def init_db() -> None:
@@ -253,6 +419,7 @@ def init_db() -> None:
     conn = connect()
     try:
         conn.executescript(SCHEMA)
+        _migrate(conn)
     finally:
         conn.close()
 

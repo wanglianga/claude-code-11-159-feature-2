@@ -305,6 +305,10 @@ def seed_demo_data(conn=None) -> bool:
                                     attachments=atts("菜单"), idem_key=None, idem_fingerprint="")
         full_approve(p201, cust2, c_note="菜单内容确认")
 
+        # ---- 开工后变更专题演示（两路线 / 回执丢失 / 撤回 / 拒费用 / 旧品处置 / 新稿再签） ----
+        from . import seed_revisions
+        seed_revisions.seed_revision_scenarios(conn, users)
+
         return True
     finally:
         if own_conn:

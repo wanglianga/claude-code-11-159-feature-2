@@ -10,6 +10,7 @@ import {
   DecisionModal, Lightbox, ProofDetail, QuoteLinesView, SpecFields, SpecSummary, TimelineView,
   emptySpec, todayPlus,
 } from '../components/business'
+import { RevisionFlow, LedgerView, DispositionPanel } from '../components/revision'
 
 export default function CustomerPage() {
   const { user, toast } = useApp()
@@ -397,6 +398,11 @@ export default function CustomerPage() {
               <div className="card-title mb-12">🧾 流转记录（真实请求与待办）</div>
               <TimelineLoader orderId={detail.id} token={token} />
             </div>
+          </div>
+          <div style={{ display: 'grid', gap: 16, gridColumn: '1 / -1' }}>
+            {detail.ledger && <LedgerView ledger={detail.ledger} />}
+            <RevisionFlow detail={detail} role="customer" onChanged={() => loadDetail(detail.id)} />
+            <DispositionPanel detail={detail} role="customer" onChanged={() => loadDetail(detail.id)} />
           </div>
         </div>
       )}

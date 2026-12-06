@@ -243,6 +243,9 @@ def serialize_order(conn: sqlite3.Connection, row: dict[str, Any], *, detailed: 
         "updated_at": row["updated_at"],
         "cancelled_at": row["cancelled_at"],
         "cancel_reason": row["cancel_reason"],
+        "unit_cost_fen": row.get("unit_cost_fen", 0),
+        "plate_change_fee_fen": row.get("plate_change_fee_fen", 0),
+        "new_unit_cost_fen": row.get("new_unit_cost_fen", 0),
     }
     if not detailed:
         latest_quote = conn.execute(
@@ -275,6 +278,22 @@ def serialize_order(conn: sqlite3.Connection, row: dict[str, Any], *, detailed: 
     data["permits"] = [serialize_permit(dict(p)) for p in permits]
     wos = conn.execute("SELECT * FROM work_orders WHERE order_id=? ORDER BY id", (row["id"],)).fetchall()
     data["work_orders"] = [serialize_work_order(dict(w)) for w in wos]
+    # 开工后变更域：变更单、模拟生产运行、旧品处置、数量台账
+    from . import revisions as _rev
+    from . import press as _press
+    from . import stock as _stock
+    data["revision_orders"] = [
+        _rev.serialize_revision(conn, dict(r))
+        for r in conn.execute("SELECT * FROM revision_orders WHERE order_id=? ORDER BY id", (row["id"],)).fetchall()
+    ]
+    data["production_runs"] = [
+        _press.serialize_run(conn, dict(r))
+        for r in conn.execute("SELECT * FROM production_runs WHERE order_id=? ORDER BY id", (row["id"],)).fetchall()
+    ]
+    data["dispositions"] = [
+        _stock.serialize_disposition(dict(d)) for d in _stock.list_dispositions(conn, row["id"])
+    ]
+    data["ledger"] = _stock.order_ledger(conn, row["id"])
     return data
 
 

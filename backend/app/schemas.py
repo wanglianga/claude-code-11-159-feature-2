@@ -54,6 +54,10 @@ class QuoteCreateIn(BaseModel):
     lines: list[QuoteLineIn] = Field(min_length=1, max_length=20)
     note: str = Field(default="", max_length=500)
     valid_days: int = Field(default=7, ge=1, le=60)
+    # 开工后变更费用规则（订单预先列明，整数分）。不传则由报价合计与数量自动推算。
+    unit_cost_fen: int | None = Field(default=None, ge=0, le=10_000_000_000)
+    plate_change_fee_fen: int | None = Field(default=None, ge=0, le=10_000_000_000)
+    new_unit_cost_fen: int | None = Field(default=None, ge=0, le=10_000_000_000)
 
 
 class ChangeRequestIn(BaseModel):
@@ -81,3 +85,36 @@ class CancelHandleIn(BaseModel):
 
 class ChangeRejectIn(BaseModel):
     note: str = Field(default="", max_length=500)
+
+
+# ---- 开工后变更（revision） ----
+
+class RevisionRejectIn(BaseModel):
+    note: str = Field(default="", max_length=500)
+
+
+class StrategyIn(BaseModel):
+    strategy: str = Field(pattern="^(stop_first|cap_first)$")
+
+
+class DispositionIn(BaseModel):
+    order_id: int
+    work_order_id: int
+    proof_version_id: int
+    revision_order_id: int | None = None
+    kind: str = Field(pattern="^(scrap|partial_delivery|quarantine)$")
+    quantity: int = Field(ge=1, le=1_000_000)
+    note: str = Field(default="", max_length=500)
+
+
+class DispositionDecideIn(BaseModel):
+    decision: str = Field(pattern="^(approve|reject)$")
+    note: str = Field(default="", max_length=500)
+
+
+class SimAdvanceIn(BaseModel):
+    minutes: float = Field(ge=0, le=100000)
+
+
+class SimAutoIn(BaseModel):
+    multiplier: float = Field(ge=0, le=1000)

@@ -10,6 +10,7 @@ import {
   QuoteLinesEditor, QuoteLineDraft, draftLinesToFen, QuoteLinesView, SpecSummary, TimelineView,
   ProofDetail, Lightbox,
 } from '../components/business'
+import { ServiceRevisionBoard } from '../components/revision'
 import type { Proof } from '../types'
 
 interface Queues {
@@ -28,7 +29,7 @@ export default function ServicePage() {
   const [queues, setQueues] = useState<Queues | null>(null)
   const [todos, setTodos] = useState<Todo[]>([])
   const [loading, setLoading] = useState(true)
-  const [tab, setTab] = useState<'quote' | 'change' | 'cancel' | 'orders'>('quote')
+  const [tab, setTab] = useState<'quote' | 'change' | 'cancel' | 'revision' | 'orders'>('quote')
 
   const [quoteTarget, setQuoteTarget] = useState<QuoteTarget>(null)
   const [lines, setLines] = useState<QuoteLineDraft[]>([{ name: '', yuan: '' }])
@@ -178,7 +179,8 @@ export default function ServicePage() {
 
       <div className="card" style={{ padding: 6, marginBottom: 16 }}>
         <div className="flex gap-6" style={{ padding: 6 }}>
-          {([['quote', `待报价 (${counts.quote})`], ['change', `变更 (${counts.change})`], ['cancel', `取消 (${counts.cancel})`], ['orders', '全部订单']] as const).map(([k, label]) => (
+          {([['quote', `待报价 (${counts.quote})`], ['change', `变更 (${counts.change})`],
+            ['cancel', `取消 (${counts.cancel})`], ['revision', '开工后变更'], ['orders', '全部订单']] as const).map(([k, label]) => (
             <button key={k} className={`btn ${tab === k ? 'btn-primary' : ''}`} onClick={() => setTab(k)}>{label}</button>
           ))}
         </div>
@@ -266,6 +268,8 @@ export default function ServicePage() {
               ))}
             </div>
           )}
+
+          {tab === 'revision' && <ServiceRevisionBoard />}
 
           {tab === 'orders' && <AllOrders onOpen={openDetail} />}
         </>

@@ -400,6 +400,130 @@ def run_race(cli: ScenarioClient) -> dict:
     return {"permit_id": permit_id, "results": results}
 
 
+def _produce_order(cli: ScenarioClient, *, title: str, qty: int = 100) -> dict:
+    """建单→含费用规则报价→接受→双审→领取开工。"""
+    order = cli.create_order("customer", title, qty=qty)
+    oid = order["id"]
+    cost = {"unit_cost_fen": 200, "plate_change_fee_fen": 5000, "new_unit_cost_fen": 180}
+    r = cli.http.post(f"/api/orders/{oid}/quotes", headers=cli.h("service"),
+                      json={"lines": [{"name": "印刷费", "amount_fen": 200 * qty}], "valid_days": 7, **cost})
+    r.raise_for_status()
+    qid = r.json()["id"]
+    cli.http.post(f"/api/quotes/{qid}/accept", headers=cli.h("customer")).raise_for_status()
+    p = cli.upload("", "prepress", oid, png("rev-base.png", "V1"), "原稿.png")
+    cli.send("prepress", p["id"])
+    cli.decide("prepress", p["tasks"]["internal"]["id"], "approve", "内审").raise_for_status()
+    rr = cli.decide("customer", p["tasks"]["customer"]["id"], "approve", "客户批准")
+    rr.raise_for_status()
+    permit = rr.json()["permit"]
+    claim = cli.http.post(f"/api/workshop/permits/{permit['id']}/claim",
+                          headers=cli.h("workshop"), json={"station": "WS-01"})
+    claim.raise_for_status()
+    return {"order": order, "proof": p, "permit": permit, "work_order": claim.json()["work_order"]}
+
+
+def _advance(cli: ScenarioClient, minutes: float) -> None:
+    r = cli.http.post("/api/workshop/sim/advance", headers=cli.h("workshop"), json={"minutes": minutes})
+    r.raise_for_status()
+
+
+def _open_revision(cli: ScenarioClient, oid: int, woid: int) -> dict:
+    r = cli.http.post(
+        "/api/revisions", headers=cli.h("customer"),
+        data={"order_id": str(oid), "work_order_id": str(woid), "reason": "客户电话号码变更，需要换版重印新号码"},
+        files={"new_file": ("改稿.png", png("rev-new.png", "V2-REV", (16, 185, 129)), "image/png")},
+    )
+    r.raise_for_status()
+    return r.json()
+
+
+def run_revision_stop_first(cli: ScenarioClient) -> dict:
+    print("\n=== RV1 路线一（先停机）：100 份已印 40，受理即停，停在 40 ===")
+    ctx = _produce_order(cli, title="场景RV1-先停机改号码")
+    oid, woid, pid = ctx["order"]["id"], ctx["work_order"]["id"], ctx["proof"]["id"]
+    _advance(cli, 4.0)
+    cli.http.post("/api/revisions/strategy", headers=cli.h("service"), json={"strategy": "stop_first"}).raise_for_status()
+    rev = _open_revision(cli, oid, woid)
+    log("RV1", "受理格式有效变更（已印40），立即签发停机", "customer", "revision_created", code=200,
+        payload={"revision": rev["revision_no"], "printed_at_request": rev["printed_at_request"],
+                 "strategy": rev["strategy"]})
+    check("RV1 受理瞬间已印=40", rev["printed_at_request"] == 40)
+    r = cli.http.post(f"/api/revisions/{rev['id']}/stop-receipt", headers=cli.h("workshop"))
+    rev = r.json()
+    check("RV1 停机回执停在第40份", r.status_code == 200 and rev["stop_command"]["stopped_sequence"] == 40,
+          f"stopped={rev['stop_command']['stopped_sequence']}")
+    # 旧品：30 报废、10 客户接受
+    d = cli.http.post("/api/dispositions", headers=cli.h("workshop"),
+                      json={"order_id": oid, "work_order_id": woid, "proof_version_id": pid,
+                            "revision_order_id": rev["id"], "kind": "scrap", "quantity": 30, "note": "错号报废"})
+    d.raise_for_status()
+    cli.http.post(f"/api/dispositions/{d.json()['id']}/decide", headers=cli.h("service"),
+                  json={"decision": "approve"}).raise_for_status()
+    d = cli.http.post("/api/dispositions", headers=cli.h("workshop"),
+                      json={"order_id": oid, "work_order_id": woid, "proof_version_id": pid,
+                            "revision_order_id": rev["id"], "kind": "partial_delivery", "quantity": 10,
+                            "note": "客户留存"})
+    d.raise_for_status()
+    cli.http.post(f"/api/dispositions/{d.json()['id']}/decide", headers=cli.h("customer"),
+                  json={"decision": "approve"}).raise_for_status()
+    s = cli.http.post(f"/api/revisions/{rev['id']}/settle", headers=cli.h("service")).json()
+    check("RV1 最终费用=29200分（8000+5000+16200）", s["final_amount_fen"] == 29200, str(s["final_amount_fen"]))
+    check("RV1 新稿应印90份（扣客户接受旧稿10，报废30不扣）", s["final_new_quantity"] == 90)
+    cli.http.post(f"/api/revisions/{rev['id']}/confirm/service", headers=cli.h("service")).raise_for_status()
+    c = cli.http.post(f"/api/revisions/{rev['id']}/confirm/customer", headers=cli.h("customer"))
+    check("RV1 双方确认后授权新规格", c.status_code == 200 and c.json()["status"] == "confirmed")
+    led = cli.http.get(f"/api/orders/{oid}/ledger", headers=cli.h("customer")).json()
+    check("RV1 台账：应得100、报废30、旧稿交付10、未做90",
+          led["owed_quantity"] == 100 and led["scrap"] == 30 and led["old_good_delivered"] == 10
+          and led["not_made"] == 90, str(led))
+    return {"order_id": oid, "revision_id": rev["id"], "ledger": led}
+
+
+def run_revision_cap_first(cli: ScenarioClient) -> dict:
+    print("\n=== RV2 路线二（先核价上限）：受理时40，第5分钟才停机停在90，客户拒费用恢复原稿 ===")
+    ctx = _produce_order(cli, title="场景RV2-先核价上限")
+    oid, woid = ctx["order"]["id"], ctx["work_order"]["id"]
+    _advance(cli, 4.0)
+    cli.http.post("/api/revisions/strategy", headers=cli.h("service"), json={"strategy": "cap_first"}).raise_for_status()
+    rev = _open_revision(cli, oid, woid)
+    check("RV2 受理后先给最坏上限、未停机", rev["status"] == "cap_offered" and rev["stop_command"] is None)
+    check("RV2 最坏上限受当前计数至总数约束", rev["cap_amount_fen"] >= 100 * 200 + 5000)
+    _advance(cli, 5.0)  # 估价期间继续印到 90
+    cli.http.post(f"/api/revisions/{rev['id']}/accept-cap", headers=cli.h("customer")).raise_for_status()
+    r = cli.http.post(f"/api/revisions/{rev['id']}/stop-receipt", headers=cli.h("workshop"))
+    rev = r.json()
+    check("RV2 第5分钟停机停在第90份", rev["stop_command"]["stopped_sequence"] == 90,
+          str(rev["stop_command"]["stopped_sequence"]))
+    d = cli.http.post(f"/api/revisions/{rev['id']}/decline", headers=cli.h("customer"),
+                      json={"note": "费用超出预期，拒绝并恢复原稿"})
+    check("RV2 客户拒费用后变更驳回", d.status_code == 200 and d.json()["status"] == "rejected")
+    run = cli.http.get(f"/api/workshop/runs/by-work-order/{woid}", headers=cli.h("workshop")).json()["run"]
+    check("RV2 原稿恢复运行且生产代=2", run["status"] == "running" and run["generation"] == 2, str(run["generation"]))
+    return {"order_id": oid, "revision_id": rev["id"]}
+
+
+def run_revision_lost_receipt(cli: ScenarioClient) -> dict:
+    print("\n=== RV3 停机回执丢失/未知：查询原停止号后重投，旧回执在恢复后失效 ===")
+    ctx = _produce_order(cli, title="场景RV3-回执丢失")
+    oid, woid = ctx["order"]["id"], ctx["work_order"]["id"]
+    _advance(cli, 2.0)
+    cli.http.post("/api/revisions/strategy", headers=cli.h("service"), json={"strategy": "stop_first"}).raise_for_status()
+    rev = _open_revision(cli, oid, woid)
+    stop_no = rev["stop_command"]["stop_no"]
+    r = cli.http.post(f"/api/revisions/{rev['id']}/stop-receipt?lost=true", headers=cli.h("workshop"))
+    check("RV3 回执丢失后指令仍 issued", r.json()["stop_command"]["status"] == "issued")
+    _advance(cli, 2.0)  # 机器继续到 40
+    q = cli.http.get(f"/api/workshop/stops/{stop_no}", headers=cli.h("workshop")).json()
+    check("RV3 按原停止号查询到当前已印40、未停机", q["current_printed"] == 40 and q["status"] == "issued", str(q))
+    r = cli.http.post(f"/api/workshop/stops/{stop_no}/deliver", headers=cli.h("workshop"))
+    check("RV3 重投后在第40份停机", r.json()["stopped_sequence"] == 40 and r.json()["status"] == "acked")
+    # 撤回恢复后，同号旧回执迟到不得停错机器
+    cli.http.post(f"/api/revisions/{rev['id']}/withdraw", headers=cli.h("customer")).raise_for_status()
+    r = cli.http.post(f"/api/workshop/stops/{stop_no}/deliver", headers=cli.h("workshop"))
+    check("RV3 恢复后旧回执判 obsolete，不停错机器", r.json()["status"] == "obsolete", r.json()["status"])
+    return {"order_id": oid, "stop_no": stop_no}
+
+
 def run_download_check(cli: ScenarioClient) -> dict:
     print("\n=== P1 下载权限与真实字节 ===")
     orders = cli.http.get("/api/orders", headers=cli.h("customer")).json()["orders"]
@@ -445,6 +569,9 @@ def main() -> int:
         s3a = run_typo_case(cli, customer_approved_old=True)
         s3b = run_typo_case(cli, customer_approved_old=False)
         race = run_race(cli)
+        rv1 = run_revision_stop_first(cli)
+        rv2 = run_revision_cap_first(cli)
+        rv3 = run_revision_lost_receipt(cli)
         dl = run_download_check(cli)
     except Exception as exc:  # noqa: BLE001
         print(f"\n场景执行异常：{type(exc).__name__}: {exc}")
@@ -463,6 +590,7 @@ def main() -> int:
             "S1_serial_total_logical_min": round(s1["serial_total_s"] / SCALE_SECONDS_PER_LOGICAL_MINUTE, 2),
             "S2_parallel_total_logical_min": round(s2["parallel_total_s"] / SCALE_SECONDS_PER_LOGICAL_MINUTE, 2),
             "S3A": s3a, "S3B": s3b, "R1": {"permit_id": race["permit_id"], "results": race["results"]},
+            "RV1": rv1, "RV2": rv2, "RV3": rv3,
             "P1": dl,
         },
         "timeline": TIMELINE,

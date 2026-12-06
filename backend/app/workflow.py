@@ -19,6 +19,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from . import storage
+from . import press
 from .audit import add_event
 from .db import now_iso, query_all, query_one, transaction
 from .errors import ApiError, bad_request, conflict, forbidden, not_found
@@ -118,7 +119,8 @@ def order_detail(conn: sqlite3.Connection, user: dict[str, Any], order_id: int) 
 # ---------------------------------------------------------------------------
 
 def create_initial_quote(conn: sqlite3.Connection, user: dict[str, Any], order_id: int,
-                        lines: list[dict[str, Any]], note: str, valid_days: int) -> dict[str, Any]:
+                        lines: list[dict[str, Any]], note: str, valid_days: int,
+                        cost_rules: dict[str, int] | None = None) -> dict[str, Any]:
     if user["role"] != "service":
         raise forbidden("只有客服可以报价")
     order = get_order(conn, order_id)
@@ -128,6 +130,12 @@ def create_initial_quote(conn: sqlite3.Connection, user: dict[str, Any], order_i
     total = sum(int(line["amount_fen"]) for line in lines)
     if total <= 0:
         raise bad_request("QUOTE_AMOUNT_INVALID", "报价合计必须大于 0（单位：分）")
+    cost_rules = cost_rules or {}
+    qty = max(1, int(order["quantity"]))
+    derived_unit = int(total // qty)
+    unit_cost = int(cost_rules.get("unit_cost_fen") or derived_unit)
+    plate_fee = int(cost_rules.get("plate_change_fee_fen") or 0)
+    new_unit = int(cost_rules.get("new_unit_cost_fen") or unit_cost)
     now = now_iso()
     until = quote_valid_until(valid_days)
     with transaction(conn):
@@ -140,9 +148,16 @@ def create_initial_quote(conn: sqlite3.Connection, user: dict[str, Any], order_i
             (order_id, json.dumps(lines, ensure_ascii=False), total, note.strip(), now, until, user["id"], now),
         )
         qid = cur.lastrowid
+        # 订单预先列明开工后变更费用规则（整数分）：旧稿每份实际成本 / 一次换版费 / 新印每份成本
+        conn.execute(
+            "UPDATE orders SET unit_cost_fen=?, plate_change_fee_fen=?, new_unit_cost_fen=? WHERE id=?",
+            (unit_cost, plate_fee, new_unit, order_id),
+        )
         conn.execute("UPDATE orders SET status='quoted', updated_at=? WHERE id=?", (now, order_id))
         add_event(conn, "quote_created", order_id=order_id, user=user,
-                  detail={"quote_id": qid, "amount_fen": total, "lines": lines, "valid_until": until})
+                  detail={"quote_id": qid, "amount_fen": total, "lines": lines, "valid_until": until,
+                          "cost_rules": {"unit_cost_fen": unit_cost, "plate_change_fee_fen": plate_fee,
+                                         "new_unit_cost_fen": new_unit}})
         quote = query_one(conn, "SELECT * FROM quotes WHERE id=?", (qid,))
     return _serialize_quote_safe(conn, quote)
 
@@ -721,6 +736,14 @@ def maybe_issue_permit(conn: sqlite3.Connection, proof_id: int, *, actor: dict[s
     if existing:
         return existing
 
+    # 授权闸门：存在未完成双方确认的开工后变更单时，禁止派新稿生成新许可（不得占同一工单）
+    from . import revisions
+    blocking = revisions.unauthorized_revision_blocks(conn, order["id"])
+    if blocking:
+        add_event(conn, "permit_blocked_revision", order_id=order["id"], user=actor,
+                  detail={"revision_no": blocking["revision_no"], "revision_status": blocking["status"]})
+        return None
+
     frozen = json.loads(order["frozen_spec_json"])
     spec_hash = canonical_spec_hash(frozen)
     now = now_iso()
@@ -736,7 +759,10 @@ def maybe_issue_permit(conn: sqlite3.Connection, proof_id: int, *, actor: dict[s
               detail={"permit_id": pid, "permit_no": permit_no, "proof_version_id": proof_id,
                       "version_no": proof["version_no"], "spec_version": proof["spec_version"],
                       "spec_hash": spec_hash[:16]})
-    return query_one(conn, "SELECT * FROM permits WHERE id=?", (pid,))
+    permit = query_one(conn, "SELECT * FROM permits WHERE id=?", (pid,))
+    # 回写开工后变更单：新稿已完成双审并取得新生产许可
+    revisions.note_new_permit(conn, order["id"], permit)
+    return permit
 
 
 # ---------------------------------------------------------------------------
@@ -889,10 +915,15 @@ def claim_permit(conn: sqlite3.Connection, user: dict[str, Any], permit_id: int,
         wo_id = cur.lastrowid
         conn.execute("UPDATE permits SET work_order_id=? WHERE id=?", (wo_id, permit_id))
         conn.execute("UPDATE orders SET status='claimed', updated_at=? WHERE id=?", (now, order["id"]))
+        # 建立本地模拟印机生产运行（计数从 0 开始，速率 10 份/业务分钟）
+        wo_row = query_one(conn, "SELECT * FROM work_orders WHERE id=?", (wo_id,))
+        press_row = press.press_for_station(conn, station_name)
+        run = press.create_run(conn, work_order=wo_row, press=press_row)
         add_event(conn, "work_claimed", order_id=order["id"], user=user,
                   detail={"permit_no": fresh["permit_no"], "wo_no": wo_no, "work_order_id": wo_id,
                           "operator": user["display_name"], "station": station_name,
-                          "claimed_at": now, "started_at": now})
+                          "claimed_at": now, "started_at": now, "run_no": run["run_no"],
+                          "press_code": press_row["press_code"], "rate_per_minute": press_row["rate_per_minute"]})
         wo = query_one(conn, "SELECT * FROM work_orders WHERE id=?", (wo_id,))
         return {"work_order": _wo_dict(conn, wo), "permit": query_one(conn, "SELECT * FROM permits WHERE id=?", (permit_id,))}
 
@@ -908,10 +939,16 @@ def complete_work_order(conn: sqlite3.Connection, user: dict[str, Any], wo_id: i
         if fresh["status"] != "active":
             raise conflict("WO_NOT_ACTIVE", f"工单当前状态为 {fresh['status']}")
         now = now_iso()
+        run = press.get_run_by_wo(conn, wo_id)
+        final_printed = None
+        if run:
+            run = press.complete_run(conn, run)
+            final_printed = run["printed_total"]
         conn.execute("UPDATE work_orders SET status='completed', completed_at=? WHERE id=?", (now, wo_id))
         conn.execute("UPDATE orders SET status='completed', updated_at=? WHERE id=?", (now, wo["order_id"]))
         add_event(conn, "work_completed", order_id=wo["order_id"], user=user,
-                  detail={"work_order_id": wo_id, "wo_no": wo["wo_no"], "completed_at": now})
+                  detail={"work_order_id": wo_id, "wo_no": wo["wo_no"], "completed_at": now,
+                          "final_printed": final_printed, "target_quantity": run["target_quantity"] if run else None})
         wo = query_one(conn, "SELECT * FROM work_orders WHERE id=?", (wo_id,))
     return _wo_dict(conn, wo)
 

@@ -419,6 +419,26 @@ export const ACTION_LABEL: Record<string, string> = {
   work_claimed: '车间领取许可并确认开工',
   work_stopped: '工单停工',
   work_completed: '车间完工上报',
+  // 开工后变更 / 印机模拟 / 旧品处置
+  revision_strategy_set: '设置开工后变更停机策略',
+  revision_created: '受理开工后变更单（保留原签样/许可/已印）',
+  revision_cap_offered: '出具最坏费用上限（先核价路线）',
+  revision_cap_accepted: '客户接受费用上限并触发停机',
+  revision_machine_stopped: '印机按停机回执停机（记录最后完成序号）',
+  revision_settled: '按实际停止点整数分结算',
+  revision_service_confirmed: '客服确认最终费用与旧品',
+  revision_customer_confirmed: '客户确认最终费用（授权新稿）',
+  revision_authorized: '双方齐认，授权新规格与新稿再签',
+  revision_terminated: '变更终结（驳回/撤回），恢复原稿',
+  revision_new_permit: '新稿双签后发放新生产许可',
+  permit_blocked_revision: '变更未授权，拦截新许可发放',
+  stop_issued: '签发停机指令（原停止号可查）',
+  stop_delivery_lost: '停机回执丢失（机器继续运行）',
+  stop_obsolete: '旧停机回执失效（生产代已变更，不停错机器）',
+  stop_acked: '停机回执确认，机器暂停',
+  run_resumed: '恢复原稿生产（生产代+1，累计等待）',
+  disposition_proposed: '登记旧品处置（报废/部分交付/隔离）',
+  disposition_decided: '批准或拒绝旧品处置',
 }
 
 function eventTone(action: string): string {

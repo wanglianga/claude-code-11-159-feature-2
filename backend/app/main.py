@@ -25,6 +25,7 @@ from .routers import auth as auth_router
 from .routers import files as files_router
 from .routers import orders as orders_router
 from .routers import proofs as proofs_router
+from .routers import revisions as revisions_router
 from .routers import workshop as workshop_router
 from .seed import seed_demo_data
 
@@ -77,6 +78,7 @@ app.include_router(auth_router.router)
 app.include_router(orders_router.router)
 app.include_router(proofs_router.router)
 app.include_router(workshop_router.router)
+app.include_router(revisions_router.router)
 app.include_router(files_router.router)
 
 

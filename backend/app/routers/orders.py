@@ -47,7 +47,14 @@ def get_timeline(order_id: int, user: dict = Depends(current_user), conn=Depends
 def create_quote(order_id: int, body: QuoteCreateIn,
                  user: dict = Depends(require_roles("service")), conn=Depends(get_db)):
     lines = [line.model_dump() for line in body.lines]
-    return workflow.create_initial_quote(conn, user, order_id, lines, body.note, body.valid_days)
+    cost_rules = {
+        "unit_cost_fen": body.unit_cost_fen,
+        "plate_change_fee_fen": body.plate_change_fee_fen,
+        "new_unit_cost_fen": body.new_unit_cost_fen,
+    }
+    cost_rules = {k: v for k, v in cost_rules.items() if v is not None}
+    return workflow.create_initial_quote(conn, user, order_id, lines, body.note, body.valid_days,
+                                         cost_rules or None)
 
 
 @router.post("/quotes/{quote_id}/accept")

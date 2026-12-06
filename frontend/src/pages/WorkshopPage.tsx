@@ -7,6 +7,8 @@ import {
 } from '../types'
 import { Badge, Empty, Loading, StatusBadge } from '../components/ui'
 import { Lightbox } from '../components/business'
+import { SimControl, RunsPanel, WorkshopDispositions } from '../components/revision'
+import type { ProductionRun } from '../types'
 
 const STATION_KEY = 'printshop_station'
 
@@ -15,6 +17,7 @@ export default function WorkshopPage() {
   const token = getToken() ?? ''
   const [permits, setPermits] = useState<ClaimablePermit[]>([])
   const [wos, setWos] = useState<WorkOrder[]>([])
+  const [runs, setRuns] = useState<ProductionRun[]>([])
   const [todos, setTodos] = useState<Todo[]>([])
   const [loading, setLoading] = useState(true)
   const [station, setStation] = useState(() => localStorage.getItem(STATION_KEY) || user?.station || '')
@@ -26,14 +29,16 @@ export default function WorkshopPage() {
   const load = useCallback(async () => {
     setLoading(true)
     try {
-      const [p, w, t] = await Promise.all([
+      const [p, w, t, r] = await Promise.all([
         api.get<{ permits: ClaimablePermit[] }>('/api/workshop/permits'),
         api.get<{ work_orders: WorkOrder[] }>('/api/workshop/work-orders'),
         api.get<{ todos: Todo[] }>('/api/auth/todos'),
+        api.get<{ runs: ProductionRun[] }>('/api/workshop/runs'),
       ])
       setPermits(p.permits)
       setWos(w.work_orders)
       setTodos(t.todos)
+      setRuns(r.runs)
     } catch (e) {
       toast('error', '车间数据加载失败', e instanceof Error ? e.message : '')
     } finally {
@@ -122,6 +127,12 @@ export default function WorkshopPage() {
         <div className="card stat-card"><div className="label">进行中工单</div><div className="value" style={{ color: 'var(--primary)' }}>{activeCount}</div><div className="sub">含本工位与其他机台</div></div>
         <div className="card stat-card"><div className="label">停工/变更工单</div><div className="value" style={{ color: 'var(--amber)' }}>{stoppedCount}</div><div className="sub">规格变更或取消受理后停工</div></div>
         <div className="card stat-card"><div className="label">当前操作者</div><div className="value" style={{ fontSize: 20 }}>{user?.display_name}</div><div className="sub">{user?.username}{user?.station ? ` · 默认工位 ${user.station}` : ''}</div></div>
+      </div>
+
+      <div style={{ display: 'grid', gap: 16, marginBottom: 16 }}>
+        <SimControl onChanged={load} />
+        <RunsPanel runs={runs} onChanged={load} />
+        <WorkshopDispositions workOrders={wos} onChanged={load} />
       </div>
 
       <h3 className="card-title mb-12">🟢 可领取许可看板（两浏览器争领以服务端事务裁决）</h3>

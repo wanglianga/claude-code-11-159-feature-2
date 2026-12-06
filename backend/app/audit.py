@@ -129,6 +129,30 @@ def todos_for_user(conn: sqlite3.Connection, user: dict[str, Any]) -> list[dict[
                     order_id=o["id"], order_no=o["order_no"], ref_id=crc["id"], ref_type="cancel_request",
                     detail=crc["reason"], created_at=crc["created_at"],
                 ))
+            # 开工后变更：接受费用上限 / 确认最终费用与旧品
+            for rv in query_all(conn, "SELECT * FROM revision_orders WHERE order_id=? ORDER BY id", (o["id"],)):
+                if rv["status"] == "cap_offered":
+                    todos.append(_todo(
+                        "revision_cap", f"变更 {rv['revision_no']} 待您接受最坏费用上限",
+                        order_id=o["id"], order_no=o["order_no"], ref_id=rv["id"], ref_type="revision",
+                        detail=f"上限 {rv['cap_amount_fen']} 分；接受后才停机，最终按实际停止点核算",
+                        created_at=rv["updated_at"]))
+                elif rv["status"] == "settled" and not rv["customer_confirmed_at"]:
+                    todos.append(_todo(
+                        "revision_confirm", f"变更 {rv['revision_no']} 最终费用待您确认",
+                        order_id=o["id"], order_no=o["order_no"], ref_id=rv["id"], ref_type="revision",
+                        detail=f"最终 {rv['final_amount_fen']} 分；未确认不会发放新生产许可",
+                        created_at=rv["updated_at"]))
+            # 旧稿部分交付待客户接受
+            for d in query_all(
+                conn,
+                "SELECT * FROM stock_dispositions WHERE order_id=? AND kind='partial_delivery' AND status='proposed'",
+                (o["id"],),
+            ):
+                todos.append(_todo(
+                    "partial_delivery_due", f"待您决定是否接受 {d['quantity']} 份旧稿部分交付",
+                    order_id=o["id"], order_no=o["order_no"], ref_id=d["id"], ref_type="disposition",
+                    detail=d["note"], created_at=d["created_at"]))
 
     elif role == "service":
         for o in query_all(conn, "SELECT * FROM orders WHERE status IN ('pending_quote','quoted') ORDER BY id"):
@@ -152,6 +176,38 @@ def todos_for_user(conn: sqlite3.Connection, user: dict[str, Any]) -> list[dict[
                 order_id=crc["order_id"], order_no=o["order_no"] if o else "", ref_id=crc["id"], ref_type="cancel_request",
                 created_at=crc["created_at"],
             ))
+        # 开工后变更待办
+        for rv in query_all(conn, "SELECT * FROM revision_orders ORDER BY id"):
+            o = query_one(conn, "SELECT order_no FROM orders WHERE id=?", (rv["order_id"],))
+            if rv["status"] == "requested":
+                todos.append(_todo(
+                    "revision_stop_due", f"变更 {rv['revision_no']} 已受理停机，待查停机回执并结算",
+                    order_id=rv["order_id"], order_no=o["order_no"] if o else "", ref_id=rv["id"], ref_type="revision",
+                    detail=f"策略 {rv['strategy']}；受理时已印 {rv['printed_at_request']} 份", created_at=rv["created_at"]))
+            elif rv["status"] in ("cap_offered", "cap_accepted"):
+                todos.append(_todo(
+                    "revision_cap_due", f"变更 {rv['revision_no']} 费用上限流程中（{rv['status']}）",
+                    order_id=rv["order_id"], order_no=o["order_no"] if o else "", ref_id=rv["id"], ref_type="revision",
+                    detail="等待客户接受上限或停机回执", created_at=rv["updated_at"]))
+            elif rv["status"] == "stopped":
+                todos.append(_todo(
+                    "revision_settle_due", f"变更 {rv['revision_no']} 已停机（停在第 {rv['stopped_sequence']} 份），待按实结算",
+                    order_id=rv["order_id"], order_no=o["order_no"] if o else "", ref_id=rv["id"], ref_type="revision",
+                    created_at=rv["updated_at"]))
+            elif rv["status"] == "settled" and not rv["service_confirmed_at"]:
+                todos.append(_todo(
+                    "revision_service_confirm_due", f"变更 {rv['revision_no']} 结算明细待客服确认",
+                    order_id=rv["order_id"], order_no=o["order_no"] if o else "", ref_id=rv["id"], ref_type="revision",
+                    detail=f"最终 {rv['final_amount_fen']} 分", created_at=rv["updated_at"]))
+        for d in query_all(
+            conn,
+            "SELECT * FROM stock_dispositions WHERE status='proposed' AND kind IN ('scrap','quarantine') ORDER BY id",
+        ):
+            o = query_one(conn, "SELECT order_no FROM orders WHERE id=?", (d["order_id"],))
+            todos.append(_todo(
+                "disposition_approve_due", f"旧品处置待客服批准：{d['kind']} {d['quantity']} 份",
+                order_id=d["order_id"], order_no=o["order_no"] if o else "", ref_id=d["id"], ref_type="disposition",
+                detail=d["note"], created_at=d["created_at"]))
 
     elif role == "prepress":
         # 内审待办
@@ -216,5 +272,23 @@ def todos_for_user(conn: sqlite3.Connection, user: dict[str, Any]) -> list[dict[
             todos.append(_todo("work_stopped", f"已停工工单 {wo['wo_no']}：{wo['stop_reason'][:40]}",
                                order_id=wo["order_id"], order_no=wo["order_no"], ref_id=wo["id"], ref_type="work_order",
                                detail=wo["stop_reason"], created_at=wo["stopped_at"]))
+        # 停机指令已签发但回执未确认（可能丢失/迟到），提醒车间按原停止号核对
+        for s in query_all(
+            conn,
+            """SELECT s.*, o.order_no FROM stop_commands s JOIN orders o ON o.id=s.order_id
+               WHERE s.status IN ('issued','delivered') ORDER BY s.id""",
+        ):
+            todos.append(_todo("stop_receipt_due", f"停机指令 {s['stop_no']} 回执待确认（可丢失/迟到）",
+                               order_id=s["order_id"], order_no=s["order_no"], ref_id=s["id"], ref_type="stop_command",
+                               detail=f"生产代 {s['run_generation']}；可按停止号查询或重投", created_at=s["created_at"]))
+        # 已暂停（停机）的生产运行，等待旧品处置或恢复
+        for r in query_all(
+            conn,
+            """SELECT r.*, o.order_no FROM production_runs r JOIN orders o ON o.id=r.order_id
+               WHERE r.status='paused' ORDER BY r.id""",
+        ):
+            todos.append(_todo("run_paused_due", f"印机已暂停：{r['run_no']} 已印 {r['printed_total']} 份，待处置旧品",
+                               order_id=r["order_id"], order_no=r["order_no"], ref_id=r["id"], ref_type="production_run",
+                               detail="报废/部分交付/隔离后再恢复或开新稿", created_at=r["paused_sim_minutes"]))
 
     return todos

@@ -220,6 +220,9 @@ export interface OrderSummary {
   latest_proof_id?: number | null
   latest_permit?: Permit | null
   latest_work_order?: WorkOrder | null
+  unit_cost_fen?: number
+  plate_change_fee_fen?: number
+  new_unit_cost_fen?: number
 }
 
 export interface OrderDetail extends OrderSummary {
@@ -229,6 +232,138 @@ export interface OrderDetail extends OrderSummary {
   proofs: Proof[]
   permits: Permit[]
   work_orders: WorkOrder[]
+  revision_orders?: RevisionOrder[]
+  production_runs?: ProductionRun[]
+  dispositions?: Disposition[]
+  ledger?: OrderLedger
+}
+
+// ---- 开工后变更（revision）领域 ----
+
+export type RevisionStrategy = 'stop_first' | 'cap_first'
+
+export type RevisionStatus =
+  | 'requested' | 'cap_offered' | 'cap_accepted' | 'stopped' | 'settled'
+  | 'confirmed' | 'permitted' | 'rejected' | 'withdrawn'
+
+export interface StopCommand {
+  id: number
+  stop_no: string
+  status: 'issued' | 'delivered' | 'acked' | 'obsolete'
+  run_generation: number
+  reason: string
+  stopped_sequence?: number | null
+  delivery_attempts: number
+  issued_sim_minutes: number
+  delivered_sim_minutes?: number | null
+  acked_at?: string | null
+  current_run_generation?: number | null
+  current_run_status?: string | null
+}
+
+export interface RevisionFile {
+  id: number
+  original_name: string
+  sha256: string
+  size_bytes: number
+  download_url: string
+}
+
+export interface RevisionOrder {
+  id: number
+  revision_no: string
+  order_id: number
+  customer_id: number
+  affected_work_order_id: number
+  wo_no?: string | null
+  original_proof_version_id: number
+  reason: string
+  strategy: RevisionStrategy
+  status: RevisionStatus
+  printed_at_request: number
+  stopped_sequence?: number | null
+  cost_rules: Record<string, number>
+  cap_amount_fen?: number | null
+  cap_accepted_at?: string | null
+  quote_id?: number | null
+  final_quote?: { id: number; amount_fen: number; status: string; lines: QuoteLine[] }
+  final_amount_fen?: number | null
+  final_old_printed?: number | null
+  final_new_quantity?: number | null
+  service_confirmed_at?: string | null
+  customer_confirmed_at?: string | null
+  new_spec_version?: number | null
+  new_proof_version_id?: number | null
+  new_permit_id?: number | null
+  rejection_note: string
+  withdrawn_at?: string | null
+  created_at: string
+  updated_at: string
+  new_file: RevisionFile | null
+  stop_command?: StopCommand | null
+  live_printed?: number | null
+}
+
+export interface ProductionRun {
+  id: number
+  run_no: string
+  work_order_id: number
+  order_id: number
+  press_code?: string | null
+  press_name?: string | null
+  rate_per_minute: number
+  target_quantity: number
+  generation: number
+  status: 'running' | 'paused' | 'completed'
+  printed_total: number
+  live_printed: number
+  wait_minutes: number
+  started_sim_minutes: number
+  paused_sim_minutes?: number | null
+  completed_sim_minutes?: number | null
+}
+
+export type DispositionKind = 'scrap' | 'partial_delivery' | 'quarantine'
+export type DispositionStatus = 'proposed' | 'approved' | 'rejected'
+
+export interface Disposition {
+  id: number
+  order_id: number
+  revision_order_id?: number | null
+  work_order_id: number
+  wo_no?: string | null
+  proof_version_id: number
+  kind: DispositionKind
+  kind_label: string
+  quantity: number
+  status: DispositionStatus
+  approver_role: string
+  approver_name?: string | null
+  requester_name?: string | null
+  note: string
+  created_at: string
+  handled_at?: string | null
+}
+
+export interface OrderLedger {
+  order_id: number
+  owed_quantity: number
+  old_printed: number
+  old_good_delivered: number
+  new_printed: number
+  new_good_delivered: number
+  scrap: number
+  quarantine: number
+  old_pending_disposition: number
+  delivered_total: number
+  not_made: number
+  scrap_does_not_reduce_owed: boolean
+}
+
+export interface SimState {
+  sim_minutes: number
+  auto_multiplier: number
+  updated_at: string
 }
 
 export interface TimelineEvent {
@@ -318,6 +453,43 @@ export const WO_STATUS_META: Record<string, { label: string; cls: string }> = {
   active: { label: '生产中', cls: 'badge-blue' },
   stopped: { label: '已停工', cls: 'badge-amber' },
   completed: { label: '已完工', cls: 'badge-green' },
+}
+
+export const REVISION_STATUS_META: Record<string, { label: string; cls: string }> = {
+  requested: { label: '已受理·停机中', cls: 'badge-amber' },
+  cap_offered: { label: '待接受费用上限', cls: 'badge-amber' },
+  cap_accepted: { label: '上限已接受·停机中', cls: 'badge-blue' },
+  stopped: { label: '机器已停·待结算', cls: 'badge-amber' },
+  settled: { label: '已结算·待双方确认', cls: 'badge-blue' },
+  confirmed: { label: '已授权·待新稿再签', cls: 'badge-violet' },
+  permitted: { label: '新稿已放行', cls: 'badge-green' },
+  rejected: { label: '已驳回/拒费用·原稿恢复', cls: 'badge-red' },
+  withdrawn: { label: '已撤回·原稿恢复', cls: 'badge-gray' },
+}
+
+export const STOP_STATUS_META: Record<string, { label: string; cls: string }> = {
+  issued: { label: '回执未达（可能丢失）', cls: 'badge-amber' },
+  delivered: { label: '已送达', cls: 'badge-blue' },
+  acked: { label: '已停机确认', cls: 'badge-green' },
+  obsolete: { label: '已失效（生产代变更）', cls: 'badge-gray' },
+}
+
+export const RUN_STATUS_META: Record<string, { label: string; cls: string }> = {
+  running: { label: '运行中', cls: 'badge-blue' },
+  paused: { label: '已暂停', cls: 'badge-amber' },
+  completed: { label: '已印完', cls: 'badge-green' },
+}
+
+export const DISPOSITION_STATUS_META: Record<string, { label: string; cls: string }> = {
+  proposed: { label: '待批准', cls: 'badge-amber' },
+  approved: { label: '已批准', cls: 'badge-green' },
+  rejected: { label: '已拒绝', cls: 'badge-red' },
+}
+
+export const DISPOSITION_KIND_META: Record<string, { label: string; cls: string }> = {
+  scrap: { label: '报废', cls: 'badge-red' },
+  partial_delivery: { label: '客户接受旧稿部分交付', cls: 'badge-blue' },
+  quarantine: { label: '隔离待定', cls: 'badge-amber' },
 }
 
 export function fenToYuan(fen: number | undefined | null): string {
